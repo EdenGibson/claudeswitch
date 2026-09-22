@@ -65,6 +65,40 @@ def _forwardable(headers) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
 
 
+def _active_auth_header() -> tuple[str, str | None]:
+    """(header name, value) for the active credential, or ("", None).
+
+    Read per request, on purpose: ``cswap switch`` rewrites the credential on
+    disk, so reading it here is what lets a switch reach a caller that holds no
+    credential of its own. An OAuth login and a setup token both authenticate
+    with ``Authorization: Bearer``; a managed key uses ``x-api-key``. They are
+    different headers, so the name travels with the value.
+    """
+    from claude_swap.credentials import get_credentials_path, looks_like_api_key
+    from claude_swap.oauth import extract_access_token
+
+    try:
+        path = get_credentials_path()
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+    except Exception as exc:  # pragma: no cover - unreadable file
+        _logger.error("could not read the active credential: %s", exc)
+        return "", None
+    if not text.strip():
+        return "", None
+    if looks_like_api_key(text):
+        return "x-api-key", text.strip()
+    token = extract_access_token(text)
+    if not token:
+        return "", None
+    return "Authorization", f"Bearer {token}"
+
+
+#: Headers that carry a caller's own identity. An injecting hop replaces the one
+#: it sets and drops the rest, or Anthropic sees two credentials and rejects the
+#: request on the one the caller sent.
+CALLER_AUTH = frozenset({"authorization", "x-api-key"})
+
+
 class Router:
     """Holds the mode watcher and the shared client session."""
 
@@ -103,11 +137,20 @@ class Router:
         if self._session is not None and not self._session.closed:
             await self._session.close()
 
-    def target(self) -> tuple[str, str, dict[str, str]]:
+    def target(self, inject: bool = False) -> tuple[str, str, dict[str, str]]:
         """(provider, upstream base, header overrides) for the next request."""
         mode = self.watcher.current()
         if mode.provider == "claude":
-            return "claude", self.anthropic_upstream, {}
+            if not inject:
+                return "claude", self.anthropic_upstream, {}
+            # The injecting hop exists for a caller that holds no credential of
+            # its own: a Claude Code running on a rented sandbox, reaching this
+            # box through a reverse tunnel. The account stays here, which is the
+            # whole point, and the sandbox never holds a token.
+            name, value = _active_auth_header()
+            if not value:
+                return "claude", self.anthropic_upstream, {}
+            return "claude", self.anthropic_upstream, {name: value}
         overrides = {}
         if self.cliproxy_token:
             overrides["Authorization"] = f"Bearer {self.cliproxy_token}"
@@ -231,14 +274,34 @@ class Router:
         payload["model"] = self.models.pick(payload.get("model"))
         return json.dumps(payload).encode("utf-8")
 
-    async def handle(self, request):
+    async def handle(self, request, inject: bool = False):
         import aiohttp
         from aiohttp import web
 
-        provider, upstream, overrides = self.target()
+        provider, upstream, overrides = self.target(inject=inject)
         url = f"{upstream}{request.rel_url}"
         headers = _forwardable(request.headers)
+        if inject and overrides:
+            # Dropped before the override lands. A caller that sent a
+            # placeholder key would otherwise arrive with two credentials, and
+            # Anthropic answers on the one it was not meant to read.
+            headers = {k: v for k, v in headers.items() if k.lower() not in CALLER_AUTH}
         headers.update(overrides)
+        if inject and not overrides:
+            _logger.error("injecting port has no readable credential to inject")
+            return web.json_response(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "message": (
+                            "cswap router: no active Claude credential to inject. "
+                            "Sign in with 'cswap add' or switch with 'cswap switch'."
+                        ),
+                    },
+                },
+                status=401,
+            )
 
         # Claude mode streams the body straight through, untouched. Codex mode
         # has to read it first: the model name in it means nothing upstream.
@@ -323,13 +386,22 @@ class Router:
         return response
 
 
-def build_app(router: Router):
-    """An aiohttp application serving the health route and the catch-all."""
+def build_app(router: Router, *, inject: bool = False):
+    """An aiohttp application serving the health route and the catch-all.
+
+    ``inject`` binds the catch-all to the credential-replacing path. It is a
+    property of the app, not of the request, so a port either injects for
+    everything it serves or for nothing.
+    """
     from aiohttp import web
 
     app = web.Application(client_max_size=0)  # 0 = no cap; requests stream
     app.router.add_get(HEALTH_PATH, router.handle_health)
-    app.router.add_route("*", "/{path:.*}", router.handle)
+
+    async def _handle(request):
+        return await router.handle(request, inject=inject)
+
+    app.router.add_route("*", "/{path:.*}", _handle)
 
     async def _close(_app):
         await router.close()
@@ -344,11 +416,25 @@ def serve(
     host: str = "127.0.0.1",
     mode_path: "Path | None" = None,
     cliproxy_token: str | None = None,
+    inject: bool = False,
 ) -> None:
     """Run the router until the process is stopped.
 
     Warning: bind loopback only. This box has a public interface, and the
     router forwards whatever Authorization header it is given.
+
+    ``inject`` replaces the caller's credential with whichever account cswap has
+    active, for a caller that cannot hold one: a Claude Code on a rented sandbox,
+    reaching this box through a reverse tunnel. It is a separate process on a
+    separate port rather than a second site on the installed one, for two
+    reasons. The verbatim path every local session depends on stays untouched by
+    anything this code does wrong. And the installed service does not have to be
+    restarted to gain the port, which would drop every in-flight request on this
+    box.
+
+    On that port, reaching it is the whole permission. Anything that can connect
+    spends the active account's quota, so it must never be bound anywhere but
+    loopback and never tunnelled to a sandbox whose ports or desktop are shared.
     """
     from aiohttp import web
 
@@ -361,4 +447,4 @@ def serve(
 
         cliproxy_token = cliproxy.api_key(create=False) or None
     router = Router(mode_path=mode_path, cliproxy_token=cliproxy_token)
-    web.run_app(build_app(router), host=host, port=port, print=None)
+    web.run_app(build_app(router, inject=inject), host=host, port=port, print=None)

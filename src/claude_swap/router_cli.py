@@ -36,7 +36,10 @@ _ROUTER_USAGE = """cswap router <command>
   start                start the router and the Codex backend
   stop                 stop both
   status [--json]      what is installed, what is running, which backend
-  serve [--port N]     run the router in this terminal (no service)
+  serve [--port N] [--inject]
+                       run the router in this terminal (no service).
+                       --inject authenticates as the active account for a
+                       caller that holds no credential, on its own port
 """
 
 _BACKEND_USAGE = """cswap backend [claude|codex [<account>]|auto]
@@ -212,12 +215,21 @@ def _status(argv: list[str]) -> None:
 def _serve(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="cswap router serve")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument(
+        "--inject",
+        action="store_true",
+        help=(
+            "replace the caller's credential with the active account's, for a "
+            "caller that holds none. Run it on its own port; reaching that port "
+            "is the whole permission."
+        ),
+    )
     args = parser.parse_args(argv)
     try:
         from claude_swap.router.server import serve
     except ImportError:
         _fail("the router needs aiohttp — 'pip install cswap[router]'")
-    serve(args.port)
+    serve(args.port, inject=args.inject)
 
 
 _ROUTER_COMMANDS = {
