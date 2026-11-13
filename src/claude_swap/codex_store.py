@@ -22,7 +22,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from claude_swap import paths
+from claude_swap import paths, pi_auth
+from claude_swap.exceptions import LockError
 from claude_swap.fsutil import replace_with_retry
 from claude_swap.locking import FileLock
 from claude_swap.oauth import _classify_usage_error as classify_usage_error
@@ -35,6 +36,17 @@ PROVIDER = "codex"
 SCHEMA_VERSION = 1
 
 _logger = logging.getLogger("claude-swap")
+
+
+def _router_renews(account: str) -> bool:
+    """Whether the router's backend serves this account, and so renews it."""
+    from claude_swap.router import cliproxy
+    from claude_swap.router.mode import read_mode
+
+    if read_mode().provider != "codex":
+        return False
+    record = cliproxy.read_credential()
+    return bool(record) and record.get("account_id") == account
 
 
 def _timestamp() -> str:
@@ -208,6 +220,72 @@ class CodexAccountStore:
                 pass
             raise
 
+    # -- copies of one login -----------------------------------------------
+
+    def settle(self, slot: str | None, email: str, blob: str) -> str:
+        """Bring every copy of one account's login to its latest generation.
+
+        One login can sit in three files at once: the slot's stored copy, the
+        live file the Codex CLI reads, and pi's. Any of their owners may renew
+        it, and OpenAI retires a refresh token once it is used, so a copy left
+        behind is spent. Returns the latest copy and writes it over each older
+        one, never the other way. ``slot`` None leaves the stored copy alone.
+
+        Call under ``self._lock()``. A refresh that follows must stay inside
+        ``pi_auth.holding`` with this call, or pi can renew in between.
+        """
+        account = pi_auth.account_of(blob)
+        if not account:
+            return blob
+        with pi_auth.holding(account):
+            stored = self.read_credential(slot, email) if slot else ""
+            live = self.read_live()
+            if pi_auth.account_of(live) != account:
+                live = ""
+            cred = pi_auth.login() if pi_auth.installed() else None
+            if cred is not None and cred["accountId"] != account:
+                cred = None
+            on_pi = pi_auth.as_blob(blob, cred) if cred else ""
+
+            best = blob
+            for copy in (stored, live, on_pi):
+                if copy and codex.later(copy, best):
+                    best = copy
+
+            def behind(copy: str) -> bool:
+                # On equal expiry the caller's copy wins, as it did before pi.
+                return not codex.same_generation(copy, best) and not codex.later(copy, best)
+
+            if slot and (not stored or behind(stored)):
+                self.write_credential(slot, email, best)
+            if live and behind(live):
+                self.write_live(best)
+            if cred:
+                renewable = not _router_renews(account)
+                if behind(on_pi) or (cred["expires"] == pi_auth.NEVER_MS) == renewable:
+                    try:
+                        pi_auth.put(best, renewable=renewable)
+                    except (OSError, ValueError) as exc:
+                        _logger.warning("pi's Codex login was not updated: %s", exc)
+            return best
+
+    def follow_pi(self, blob: str, previous: str) -> str:
+        """Move pi onto ``blob`` when it held ``previous``, the login replaced.
+
+        A pi logged in to any other account is the user's own and stays. Call
+        under ``pi_auth.locked``, after ``settle`` banked pi's latest copy of
+        ``previous``. Returns a note when pi did not follow, else "".
+        """
+        cred = pi_auth.login() if pi_auth.installed() else None
+        old, new = pi_auth.account_of(previous), pi_auth.account_of(blob)
+        if cred is None or not old or old == new or cred["accountId"] != old:
+            return ""
+        try:
+            pi_auth.put(blob, renewable=not _router_renews(new))
+        except (OSError, ValueError) as exc:
+            return f"pi did not follow: {exc}"
+        return ""
+
     # -- resolution ---------------------------------------------------------
 
     def resolve(self, identifier: str) -> tuple[str, dict]:
@@ -244,7 +322,7 @@ class CodexAccountStore:
             return
         for slot, record in data["accounts"].items():
             if record.get("accountId") == ident.account_uuid:
-                self.write_credential(slot, str(record.get("email", "")), live)
+                self.settle(slot, str(record.get("email", "")), live)
                 return
 
     def add_current(self) -> tuple[str, AccountIdentity]:
@@ -289,7 +367,7 @@ class CodexAccountStore:
         Raises ValueError when the account is unknown or its stored credential
         is missing.
         """
-        with self._lock():
+        with self._lock(), pi_auth.switching() as pi_note:
             data = self._read_sequence()
             slot, record = self.resolve(identifier)
             email = str(record.get("email", ""))
@@ -304,7 +382,10 @@ class CodexAccountStore:
                     f"No stored credential for slot {slot} ({email}). "
                     f"Re-add it with 'cswap codex add'."
                 )
+            previous = self.read_live()
             self.write_live(blob)
+            if not pi_note:
+                self.follow_pi(self.settle(slot, email, blob), previous)
             data["activeAccountNumber"] = int(slot)
             self._write_sequence(data)
         return slot, email
@@ -389,16 +470,21 @@ class CodexAccountStore:
             if not blob:
                 continue
 
-            if codex.is_expired(blob):
-                refreshed = codex.try_refresh(blob)
-                if refreshed.error is not None:
-                    if refreshed.error in ("invalid_grant", "no_refresh_token"):
-                        sentinels[slot] = "token expired"
-                    continue
-                blob = refreshed.credentials
-                self.write_credential(slot, email, blob)
-                if live_owned:
-                    self.write_live(blob)
+            # Every copy of the login first, so a renewal pi or the Codex CLI
+            # made is used rather than spent again. pi's lock stays held across
+            # the refresh, and the result reaches each copy before it is let go.
+            try:
+                with self._lock(), pi_auth.holding(account_id):
+                    blob = self.settle(slot, email, blob)
+                    if codex.is_expired(blob):
+                        refreshed = codex.try_refresh(blob)
+                        if refreshed.error is not None:
+                            if refreshed.error in ("invalid_grant", "no_refresh_token"):
+                                sentinels[slot] = "token expired"
+                            continue
+                        blob = self.settle(slot, email, refreshed.credentials)
+            except (pi_auth.Busy, LockError):
+                continue
 
             try:
                 usage = codex.fetch_usage(blob)

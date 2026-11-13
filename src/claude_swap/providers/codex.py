@@ -153,6 +153,28 @@ def is_expired(blob: str) -> bool:
     return time.time() + EXPIRY_BUFFER_S >= expires_at
 
 
+def same_generation(blob: str, other: str) -> bool:
+    """Whether two credential bodies carry the same tokens."""
+    mine, theirs = _tokens(blob) or {}, _tokens(other) or {}
+    fields = ("access_token", "refresh_token")
+    return [mine.get(f) for f in fields] == [theirs.get(f) for f in fields]
+
+
+def later(blob: str, other: str) -> bool:
+    """Whether ``blob`` is a later generation of a login than ``other``.
+
+    Every grant issues new tokens with a later expiry, so the copy that expires
+    later is the newer one. Equal tokens are one generation whatever the clock
+    says, and an unreadable expiry is never later.
+    """
+    if same_generation(blob, other):
+        return False
+    expires, other_expires = access_token_expires_at(blob), access_token_expires_at(other)
+    if expires is None:
+        return False
+    return other_expires is None or expires > other_expires
+
+
 #: Window length in seconds -> the normalized key cswap already uses.
 #: Anything else becomes a ``scoped`` entry named by its length in hours, so a
 #: new window the provider adds is surfaced rather than silently dropped.

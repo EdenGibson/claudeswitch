@@ -256,6 +256,19 @@ warnings. The saved account stays selected when a live update fails; JSON switch
 output includes a `liveSessions` report. Repeating the switch retries live updates,
 even when the saved account already matches.
 
+**pi follows the Codex login.** If [pi](https://github.com/earendil-works/pi) is logged in to
+Codex (`/login` in pi, provider `openai-codex`) as the account cswap has live, `cswap switch`
+moves pi too. pi re-reads its `~/.pi/agent/auth.json` on the next request, so a running pi needs
+no restart. A pi logged in to some other account is left alone. `PI_CODING_AGENT_DIR` is honoured.
+
+pi renews its own token, and OpenAI refresh tokens are single-use, so cswap keeps every copy of a
+login on its latest generation: the slot, `~/.codex/auth.json`, and pi's file. A switch saves pi's
+renewal into the slot first. A renewal by cswap or the Codex CLI reaches pi at the next usage poll.
+cswap renews a login pi holds only under pi's own file lock, which pi checks before it renews. A
+switch waits up to 35 seconds for that lock and fails rather than move only half the copies. While
+the router serves an account, pi gets that account's fresh token but never renews it, since
+CLIProxyAPI does.
+
 **Account rotation never crosses providers.** `cswap auto` and bare `cswap switch` rotate Claude
 accounts only. Pick a Codex account by naming it. Moving the *backend* between providers is a
 separate decision, made by `cswap backend` or by

@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from claude_swap import paths
+from claude_swap import paths, pi_auth
 from claude_swap.codex_store import CodexAccountStore
 from claude_swap.locking import FileLock
 from claude_swap.providers import codex
@@ -63,31 +63,38 @@ class CredentialSource:
             current = parse(blob)
             if previous and previous.account_id != current.account_id:
                 raise ValueError('Account changed; retry with the selected account')
-            force = previous is not None and previous.revision == current.revision
-            if not force and not codex.is_expired(blob):
-                return current
-            # Several Codex subsystems can reject the same fresh token at once.
-            # Give them the completed exchange instead of rotating it repeatedly.
-            if current.revision == self._refreshed_revision and time.monotonic() - self._refreshed_at < 30:
-                return current
-            if current.revision == self._failed_revision and time.monotonic() < self._retry_at:
-                raise ValueError('Token refresh is on cooldown; retry later')
-            result = codex.try_refresh(blob, timeout_s=5)
-            if result.error or not result.credentials:
-                self._failed_revision = current.revision
-                self._retry_at = time.monotonic() + 60
-                raise ValueError('Codex token refresh failed; check the account login')
-            refreshed = parse(result.credentials)
-            if refreshed.account_id != current.account_id:
-                raise ValueError('Token refresh returned a different account')
-            # Codex itself does not take our lock. Preserve an external login.
-            if self.store.read_live() != blob:
-                latest = parse(self.store.read_live())
-                if latest.account_id != refreshed.account_id:
-                    self._save_account(result.credentials, refreshed.account_id)
-                raise ValueError('Login changed during token refresh; retry')
-            self.store.write_live(result.credentials)
-            self._save_account(result.credentials, refreshed.account_id)
+            # pi may share this login. Its lock stays held across the refresh,
+            # so pi cannot renew the same token meanwhile, and a renewal pi
+            # already made reaches the live file first and is used as is.
+            with pi_auth.holding(pi_auth.account_of(blob)):
+                blob = self.store.settle(None, '', blob)
+                current = parse(blob)
+                force = previous is not None and previous.revision == current.revision
+                if not force and not codex.is_expired(blob):
+                    return current
+                # Several Codex subsystems can reject the same fresh token at once.
+                # Give them the completed exchange instead of rotating it repeatedly.
+                if current.revision == self._refreshed_revision and time.monotonic() - self._refreshed_at < 30:
+                    return current
+                if current.revision == self._failed_revision and time.monotonic() < self._retry_at:
+                    raise ValueError('Token refresh is on cooldown; retry later')
+                result = codex.try_refresh(blob, timeout_s=5)
+                if result.error or not result.credentials:
+                    self._failed_revision = current.revision
+                    self._retry_at = time.monotonic() + 60
+                    raise ValueError('Codex token refresh failed; check the account login')
+                refreshed = parse(result.credentials)
+                if refreshed.account_id != current.account_id:
+                    raise ValueError('Token refresh returned a different account')
+                # Codex itself does not take our lock. Preserve an external login.
+                if self.store.read_live() != blob:
+                    latest = parse(self.store.read_live())
+                    if latest.account_id != refreshed.account_id:
+                        self._save_account(result.credentials, refreshed.account_id)
+                    raise ValueError('Login changed during token refresh; retry')
+                self.store.write_live(result.credentials)
+                self.store.settle(None, '', result.credentials)
+                self._save_account(result.credentials, refreshed.account_id)
             self._refreshed_revision = refreshed.revision
             self._refreshed_at = time.monotonic()
             return refreshed
