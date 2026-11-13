@@ -3693,38 +3693,40 @@ class ClaudeAccountSwitcher:
         if provider != "codex":
             return FetchRecord(sentinel=USAGE_NO_CREDENTIALS)
 
+        from claude_swap import pi_auth
         from claude_swap.codex_store import CodexAccountStore
         from claude_swap.providers import codex
         from claude_swap.router import switching as router_switching
 
         store = CodexAccountStore()
         blob = creds
-        if router_switching.router_serves(str(account_num)):
-            if router_switching.sync_back(self, str(account_num)):
-                blob = self._read_provider_material(str(account_num), email) or blob
-            if codex.is_expired(blob):
-                return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
-        elif codex.is_expired(blob):
-            refreshed = codex.try_refresh(blob)
-            if refreshed.error is not None:
-                if refreshed.error in ("invalid_grant", "no_refresh_token"):
-                    return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
-                return FetchRecord(error=refreshed.error)
-            blob = refreshed.credentials
-            store.write_credential(account_num, email, blob)
-            # The live file is a second holder of the same single-use token.
-            # Guarded by identity, so a login made outside cswap is not
-            # overwritten with another account's credential.
-            live = store.read_live()
-            if live:
-                live_identity = codex.identity(live)
-                new_identity = codex.identity(blob)
-                if (
-                    live_identity is not None
-                    and new_identity is not None
-                    and live_identity.account_uuid == new_identity.account_uuid
-                ):
-                    store.write_live(blob)
+        account = pi_auth.account_of(blob)
+        try:
+            # The store lock keeps a switch from landing between the reads and
+            # the writes. pi's lock stays held across the refresh, so pi cannot
+            # renew the same token meanwhile, and the result reaches pi before
+            # it is let go.
+            with store._lock(), pi_auth.holding(account):
+                if router_switching.router_serves(str(account_num)):
+                    if router_switching.sync_back(self, str(account_num)):
+                        blob = self._read_provider_material(str(account_num), email) or blob
+                    # The backend's rotation reaches pi too, and pi never renews it.
+                    blob = store.settle(account_num, email, blob)
+                    if codex.is_expired(blob):
+                        return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+                else:
+                    # A renewal pi or the Codex CLI already made is used, not
+                    # spent again.
+                    blob = store.settle(account_num, email, blob)
+                    if codex.is_expired(blob):
+                        refreshed = codex.try_refresh(blob)
+                        if refreshed.error is not None:
+                            if refreshed.error in ("invalid_grant", "no_refresh_token"):
+                                return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+                            return FetchRecord(error=refreshed.error)
+                        blob = store.settle(account_num, email, refreshed.credentials)
+        except (pi_auth.Busy, LockError):
+            return FetchRecord(error="transient")
 
         try:
             usage = codex.fetch_usage(blob)
@@ -5022,6 +5024,7 @@ class ClaudeAccountSwitcher:
         if provider != "codex":
             raise ConfigError(f"Cannot switch a {provider} account")
 
+        from claude_swap import pi_auth
         from claude_swap.codex_store import CodexAccountStore
         from claude_swap.codex_live import sync_live
 
@@ -5034,24 +5037,36 @@ class ClaudeAccountSwitcher:
         # live, the recapture stores the fresh blob and the read gives back
         # those same bytes. Reading first would write a stale copy over a
         # rotated single-use refresh token, spending the user's login.
-        with store._lock(), FileLock(self.lock_file):
-            data = self._get_sequence_data() or {}
-            account = data.get('accounts', {}).get(str(account_num), {})
-            if account.get('provider') != provider or account.get('email') != email:
-                raise ConfigError('Account changed during the switch; retry')
-            self._recapture_provider_live(provider, data)
-            blob = store.read_credential(str(account_num), email)
-            if not blob:
-                raise ConfigError(
-                    f"No stored credential for Account-{account_num} ({email}). "
-                    f"Re-add it with 'cswap add --provider {provider}'."
-                )
-            store.write_live(blob)
-            data.setdefault('activeProviderAccounts', {})[provider] = str(account_num)
-            self._write_json(self.sequence_file, data)
+        # pi's lock is held for the whole switch. Between the recapture that
+        # banks pi's latest copy and the move onto the new account, a renewal
+        # by pi would be lost, and the banked copy spent.
+        try:
+            with store._lock(), FileLock(self.lock_file), pi_auth.switching() as pi_note:
+                data = self._get_sequence_data() or {}
+                account = data.get('accounts', {}).get(str(account_num), {})
+                if account.get('provider') != provider or account.get('email') != email:
+                    raise ConfigError('Account changed during the switch; retry')
+                self._recapture_provider_live(provider, data)
+                blob = store.read_credential(str(account_num), email)
+                if not blob:
+                    raise ConfigError(
+                        f"No stored credential for Account-{account_num} ({email}). "
+                        f"Re-add it with 'cswap add --provider {provider}'."
+                    )
+                previous = store.read_live()
+                store.write_live(blob)
+                if not pi_note:
+                    blob = store.settle(str(account_num), email, blob)
+                    pi_note = store.follow_pi(blob, previous)
+                data.setdefault('activeProviderAccounts', {})[provider] = str(account_num)
+                self._write_json(self.sequence_file, data)
+        except pi_auth.Busy as exc:
+            raise ConfigError(
+                f"pi is renewing its Codex login ({exc}); retry the switch"
+            ) from None
         note = router_switching.follow_switch(self, provider, str(account_num))
         live = sync_live()
-        notes = ([note] if note else []) + live['warnings']
+        notes = [n for n in (pi_note, note) if n] + live['warnings']
 
         if json_output:
             return {
@@ -5093,7 +5108,9 @@ class ClaudeAccountSwitcher:
             if account.get("provider") != provider:
                 continue
             if account.get("uuid") == identity.account_uuid:
-                store.write_credential(str(num), account.get("email", ""), live)
+                # Through settle, not a bare write: pi may hold a later
+                # renewal of this login than the live file does.
+                store.settle(str(num), account.get("email", ""), live)
                 return
 
     def _record_provider_active(self, provider: str, account_num: str) -> None:
