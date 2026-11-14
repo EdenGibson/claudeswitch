@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from claude_swap import codex_live, paths
+from claude_swap.codex_live import remote as remote_module
 from claude_swap.codex_live.credentials import CredentialSource, parse
 from claude_swap.codex_live.discovery import Listener, connect_socket, discover
 from claude_swap.codex_store import CodexAccountStore
@@ -147,6 +148,28 @@ def test_discovery_excludes_other_homes_overrides_and_remote_clients(temp_home, 
         assert unsupported == [5, 6]
 
 
+@pytest.mark.skipif(not hasattr(socket, 'SO_PEERCRED'), reason='Linux discovery')
+def test_discovery_finds_managed_daemon_on_default_socket(temp_home, tmp_path):
+    # `codex app-server --listen unix://` names no path. Codex serves the
+    # control socket under CODEX_HOME, which every `--remote` TUI dials.
+    proc = tmp_path / 'proc'
+    (proc / '7').mkdir(parents=True)
+    home = temp_home / '.codex'
+    control = home / 'app-server-control'
+    control.mkdir(parents=True)
+    with socket.socket(socket.AF_UNIX) as server:
+        endpoint = str(tmp_path / 'daemon.sock')
+        server.bind(endpoint)
+        (control / 'app-server-control.sock').symlink_to(endpoint)
+        (proc / '7' / 'exe').symlink_to(tmp_path / 'bin' / 'codex')
+        (proc / '7' / 'cmdline').write_bytes(
+            b'codex\0app-server\0--listen\0unix://\0--managed-daemon\0')
+        (proc / '7' / 'environ').write_bytes(('HOME=' + str(temp_home) + '\0').encode())
+        rows, unsupported = discover(home, proc)
+        assert rows == [Listener(7, endpoint)]
+        assert unsupported == []
+
+
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux live sync')
 def test_sync_reports_partial_failure(temp_home, monkeypatch):
     store = CodexAccountStore()
@@ -201,3 +224,145 @@ def test_no_listeners_does_not_start_helper(temp_home, monkeypatch):
     monkeypatch.setattr(codex_live, '_start_service', start)
     assert codex_live.sync_live()['updated'] == 0
     start.assert_not_called()
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux live sync')
+def test_sync_reports_remote_rows_from_the_helper(temp_home, monkeypatch):
+    # The same pid on two machines is two servers. Only the helper looks at
+    # remote hosts, so its rows and errors carry them into the report.
+    CodexAccountStore().write_live(make_codex_auth())
+    monkeypatch.setattr(codex_live, 'discover', lambda _home: ([Listener(1, '/a')], []))
+    monkeypatch.setattr(codex_live, 'live_hosts', lambda: ('mac', 'laptop'))
+    monkeypatch.setattr(codex_live, '_start_service', lambda: None)
+
+    def status():
+        request = json.loads((codex_live.state_dir() / 'request.json').read_text())
+        return {'requestId': request['id'], 'accountId': 'acc-0001', 'servers': [
+            {'pid': 1, 'status': 'updated'}, {'pid': 1, 'host': 'mac', 'status': 'failed'},
+        ], 'unsupported': ['mac:9'], 'remoteErrors': ['laptop: Codex discovery failed (OSError)']}
+
+    monkeypatch.setattr(codex_live, 'read_status', status)
+    report = codex_live.sync_live()
+    assert report['updated'] == 1
+    assert report['failed'] == [{'pid': 1, 'host': 'mac', 'status': 'failed'}]
+    assert report['unsupported'] == ['mac:9']
+    assert report['warnings'][0] == 'laptop: Codex discovery failed (OSError)'
+
+
+def test_remote_hosts_start_the_helper_without_local_servers(temp_home, monkeypatch):
+    CodexAccountStore().write_live(make_codex_auth())
+    monkeypatch.setattr(codex_live, 'discover', lambda _home: ([], []))
+    monkeypatch.setattr(codex_live, 'live_hosts', lambda: ('mac',))
+    start = Mock()
+    monkeypatch.setattr(codex_live, '_start_service', start)
+    codex_live.sync_live(timeout=.01)
+    start.assert_called_once()
+
+
+def test_live_hosts_come_from_settings(temp_home):
+    from claude_swap.settings import set_setting
+    assert codex_live.live_hosts() == ()
+    set_setting(paths.get_backup_root(), 'codex.liveHosts', 'mac, user@box ,mac')
+    assert codex_live.live_hosts() == ('mac', 'user@box')
+
+
+@pytest.mark.parametrize('value', ['-oProxyCommand=x', 'mac;rm', 'a b', '$(id)'])
+def test_live_hosts_reject_options_and_shell_syntax(temp_home, value):
+    from claude_swap.exceptions import ConfigError
+    from claude_swap.settings import set_setting
+    with pytest.raises(ConfigError):
+        set_setting(paths.get_backup_root(), 'codex.liveHosts', value)
+
+
+def test_remote_discovery_tags_host(monkeypatch):
+    remote = remote_module
+    calls = []
+
+    def run(cmd, **_kw):
+        calls.append(cmd)
+        return Mock(returncode=0, stdout=json.dumps({'listeners': [[7, '/s.sock']], 'unsupported': [8]}))
+
+    monkeypatch.setattr(remote.subprocess, 'run', run)
+    remotes = remote.Remotes()
+    assert remotes.due('mac')
+    remotes.refresh('mac')
+    assert not remotes.due('mac')
+    assert remotes.listeners() == [Listener(7, '/s.sock', 'mac')]
+    assert remotes.unsupported() == ['mac:8']
+    assert calls[0][-3:-1] == ['mac', '--']
+
+
+def test_failed_refresh_keeps_the_last_good_answer(monkeypatch):
+    # A sleeping laptop must not close working connections or end the helper.
+    remote = remote_module
+    answers = iter([Mock(returncode=0, stdout=json.dumps({'listeners': [[7, '/s']], 'unsupported': []})),
+                    Mock(returncode=255, stdout='')])
+    monkeypatch.setattr(remote.subprocess, 'run', lambda *_a, **_kw: next(answers))
+    remotes = remote.Remotes()
+    remotes.refresh('mac')
+    remotes.invalidate('mac')
+    assert remotes.due('mac')
+    remotes.refresh('mac')
+    assert remotes.listeners() == [Listener(7, '/s', 'mac')]
+    assert remotes.errors == {'mac': 'mac: Codex discovery failed (OSError)'}
+    remotes.keep(())
+    assert remotes.listeners() == [] and remotes.errors == {}
+
+
+def test_remote_script_lists_listeners_with_the_shared_rules(temp_home, tmp_path):
+    # The Linux branch of the remote script, run here in place of ssh.
+    import subprocess
+    from claude_swap.codex_live.remote import SCRIPT
+    result = subprocess.run([sys.executable, '-c', SCRIPT, 'list'], capture_output=True, text=True,
+                            env={**os.environ, 'HOME': str(temp_home)}, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {'listeners': [], 'unsupported': []}
+
+
+@pytest.mark.skipif(not hasattr(socket, 'SO_PEERCRED'), reason='Linux discovery')
+def test_managed_daemon_without_control_socket_is_unsupported(temp_home, tmp_path):
+    proc = tmp_path / 'proc'
+    (proc / '7').mkdir(parents=True)
+    (proc / '7' / 'exe').symlink_to(tmp_path / 'bin' / 'codex')
+    (proc / '7' / 'cmdline').write_bytes(b'codex\0app-server\0--listen\0unix://\0')
+    (proc / '7' / 'environ').write_bytes(('HOME=' + str(temp_home) + '\0').encode())
+    assert discover(temp_home / '.codex', proc) == ([], [7])
+
+
+def test_bad_live_hosts_warn_once(temp_home, caplog):
+    from claude_swap import settings
+    root = paths.get_backup_root()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / 'settings.json').write_text(json.dumps({'codex': {'liveHosts': 'mac;rm-once'}}))
+    for _ in range(3):
+        assert settings.load_codex_settings(root).live_hosts is None
+    assert sum('liveHosts' in r.message for r in caplog.records) == 1
+
+
+@pytest.mark.skipif(not hasattr(socket, 'SO_PEERCRED'), reason='Linux peer check')
+@pytest.mark.parametrize('right_pid', [True, False])
+def test_relay_forwards_only_to_the_expected_server(tmp_path, right_pid):
+    # The relay half of the remote script, run here in place of ssh.
+    import subprocess
+    from claude_swap.codex_live.remote import SCRIPT
+    path = str(tmp_path / 's.sock')
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(path)
+        server.listen()
+        pid = os.getpid() if right_pid else 1
+        relay = subprocess.Popen([sys.executable, '-c', SCRIPT, 'relay', path, str(pid)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        conn, _ = server.accept()
+        with conn:
+            if right_pid:
+                relay.stdin.write(b'ping')
+                relay.stdin.flush()
+                assert conn.recv(4) == b'ping'
+                conn.sendall(b'pong')
+                assert relay.stdout.read(4) == b'pong'
+                relay.stdin.close()
+                assert relay.wait(5) == 0
+            else:
+                assert relay.wait(5) == 3
+                relay.stdin.close()
+        relay.stdout.close()

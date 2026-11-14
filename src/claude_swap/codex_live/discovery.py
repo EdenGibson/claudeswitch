@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import os
 import socket
-import stat
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+
+from .rules import classify
 
 
 @dataclass(frozen=True)
 class Listener:
     pid: int
     path: str
+    host: str = ''  # an ssh host, or empty for this machine
+
+    @property
+    def key(self) -> str:
+        return f'{self.host}:{self.pid}' if self.host else str(self.pid)
 
 
 def discover(home: Path, proc: Path = Path('/proc')) -> tuple[list[Listener], list[int]]:
@@ -37,33 +43,14 @@ def discover(home: Path, proc: Path = Path('/proc')) -> tuple[list[Listener], li
             env = dict(item.split('=', 1) for item in
                        process.joinpath('environ').read_bytes().decode().split('\0')
                        if '=' in item)
-            if any(env.get(key) for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')):
-                continue
             selected = Path(env.get('CODEX_HOME') or str(Path(env['HOME']) / '.codex'))
             if not selected.is_absolute():
                 selected = process.joinpath('cwd').resolve() / selected
-            if selected.resolve() != home.resolve():
-                continue
-            if '--remote' in args or any(arg.startswith('--remote=') for arg in args):
-                continue
-            if 'app-server' not in args:
-                # Ignore one-shot commands such as login, exec, and schema generation.
-                commands = {'exec', 'e', 'login', 'logout', 'features', 'mcp', 'mcp-server',
-                            'help', 'completion', 'debug', 'sandbox', 'apply', 'review',
-                            'cloud', 'app', 'archive', 'unarchive', 'delete'}
-                if not commands.intersection(args[1:]) and not {'--help', '--version'}.intersection(args):
-                    unsupported.append(int(process.name))
-                continue
-            endpoint = next((arg.split('=', 1)[1] for arg in args if arg.startswith('--listen=')), '')
-            if '--listen' in args:
-                endpoint = args[args.index('--listen') + 1]
-            if not endpoint.startswith('unix:///'):
-                unsupported.append(int(process.name))
-                continue
-            path = endpoint.removeprefix('unix://')
-            info = Path(path).stat()
-            if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+            kind, path = classify(args, env, str(selected), str(home))
+            if kind == 'listen':
                 listeners.append(Listener(int(process.name), path))
+            elif kind == 'unsupported':
+                unsupported.append(int(process.name))
         except (OSError, ValueError, KeyError, IndexError, UnicodeError):
             continue  # Process exited or is not inspectable by this user.
     return sorted(listeners, key=lambda row: row.pid), sorted(unsupported)

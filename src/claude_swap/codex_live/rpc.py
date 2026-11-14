@@ -10,7 +10,8 @@ import logging
 from websockets.asyncio.client import unix_connect
 
 from .credentials import Credential, CredentialSource
-from .discovery import Listener, connect_socket
+from .discovery import Listener
+from .remote import open_listener
 
 
 class AuthClient:
@@ -18,6 +19,7 @@ class AuthClient:
         self.listener = listener
         self.source = source
         self.credential: Credential | None = None
+        self.relay = None
         self.ws = None
         self.reader = None
         self.pending: dict[str, asyncio.Future] = {}
@@ -28,12 +30,15 @@ class AuthClient:
         # WebSocket debug logs include frames, which contain access tokens.
         logger = logging.getLogger('claude-swap.codex-auth-wire')
         logger.disabled = True
-        sock = await asyncio.to_thread(connect_socket, self.listener)
+        sock, self.relay = await asyncio.to_thread(open_listener, self.listener)
         try:
-            self.ws = await unix_connect(sock=sock, open_timeout=3, close_timeout=1,
+            # An ssh relay needs a round trip before the handshake can finish.
+            timeout = 10 if self.relay else 3
+            self.ws = await unix_connect(sock=sock, open_timeout=timeout, close_timeout=1,
                                          compression=None, max_size=2**20, logger=logger)
         except BaseException:
             sock.close()
+            self._stop_relay()
             raise
         self.reader = asyncio.create_task(self._receive())
         await self.request('initialize', {
@@ -118,3 +123,11 @@ class AuthClient:
             task.cancel()
         if self.callbacks:
             await asyncio.gather(*self.callbacks, return_exceptions=True)
+        self._stop_relay()
+
+    def _stop_relay(self) -> None:
+        if self.relay and self.relay.poll() is None:
+            self.relay.kill()
+            with contextlib.suppress(Exception):
+                self.relay.wait(2)
+        self.relay = None

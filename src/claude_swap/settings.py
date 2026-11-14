@@ -72,7 +72,17 @@ class UiSettings:
     theme: str = "auto"
 
 
-_SECTION_DEFAULT_SOURCES = {"autoswitch": AutoSwitchSettings, "ui": UiSettings}
+@dataclass(frozen=True)
+class CodexSettings:
+    """Codex preferences (``codex`` section). ``live_hosts`` names ssh hosts
+    whose Codex app servers follow the selected account, comma-separated."""
+
+    live_hosts: str | None = None
+
+
+_SECTION_DEFAULT_SOURCES = {
+    "autoswitch": AutoSwitchSettings, "ui": UiSettings, "codex": CodexSettings,
+}
 
 
 @dataclass(frozen=True)
@@ -86,8 +96,8 @@ class SettingSpec:
 
     section: str  # top-level JSON section ("autoswitch", "ui")
     json_key: str  # camelCase key inside the section
-    field: str  # snake_case AutoSwitchSettings field
-    kind: str  # "float" | "int" | "bool" | "choice"
+    field: str  # snake_case field of the section's dataclass
+    kind: str  # "float" | "int" | "bool" | "choice" | "string" | "hosts"
     lo: float | None = None
     hi: float | None = None
     choices: tuple[str, ...] = ()
@@ -149,6 +159,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
         ),
+        SettingSpec(
+            "codex", "liveHosts", "live_hosts", "hosts",
+            help="ssh hosts whose Codex servers follow the selected account (e.g. mac)",
+        ),
     )
 }
 
@@ -175,6 +189,16 @@ def parse_model_names(value: str | None) -> tuple[str, ...]:
         if name and name.lower() not in seen:
             seen[name.lower()] = name
     return tuple(seen.values())
+
+
+def parse_hosts(value: str | None) -> tuple[str, ...]:
+    """Split a comma-separated ssh host list. A name that could pass as an
+    ssh option, or carry shell syntax, raises ValueError."""
+    hosts = tuple(dict.fromkeys(part.strip() for part in (value or "").split(",") if part.strip()))
+    for host in hosts:
+        if host.startswith("-") or not all(c.isalnum() or c in "._-@" for c in host):
+            raise ValueError(f"invalid ssh host {host!r}")
+    return hosts
 
 
 def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
@@ -258,6 +282,26 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
     return UiSettings(theme=theme)
 
 
+def load_codex_settings(backup_root: Path) -> CodexSettings:
+    """Load the codex section; an invalid host list → default (no hosts)."""
+    section = _read_raw(settings_path(backup_root)).get("codex")
+    if not isinstance(section, dict):
+        return CodexSettings()
+    hosts = section.get("liveHosts")
+    try:
+        if isinstance(hosts, str) and parse_hosts(hosts):
+            return CodexSettings(live_hosts=hosts)
+    except ValueError as e:
+        # The live helper reads this every second. Warn once per bad value.
+        if hosts not in _warned_hosts:
+            _warned_hosts.add(hosts)
+            _logger.warning("settings.json: codex.liveHosts %s; ignoring it", e)
+    return CodexSettings()
+
+
+_warned_hosts: set[str] = set()
+
+
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
     path = settings_path(backup_root)
@@ -311,6 +355,17 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
                 f"{spec.dotted} must be one of: {', '.join(spec.choices)}"
             )
         return raw_value
+    if spec.kind == "hosts":
+        try:
+            hosts = parse_hosts(raw_value)
+        except ValueError as e:
+            raise ConfigError(f"{spec.dotted}: {e}") from None
+        if not hosts:
+            raise ConfigError(
+                f"{spec.dotted} expects host names; use "
+                f"'cswap config unset {spec.dotted}' to clear it"
+            )
+        return ",".join(hosts)
     if spec.kind == "string":
         value = raw_value.strip()
         if not value:
@@ -422,6 +477,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     loaded = {
         "autoswitch": load_settings(backup_root),
         "ui": load_ui_settings(backup_root),
+        "codex": load_codex_settings(backup_root),
     }
     rows = []
     for spec in SETTING_SPECS.values():

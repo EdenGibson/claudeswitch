@@ -14,15 +14,20 @@ from pathlib import Path
 
 from claude_swap import paths
 from claude_swap.codex_store import CodexAccountStore
-from claude_swap.settings import atomic_write_json
+from claude_swap.settings import atomic_write_json, load_codex_settings, parse_hosts
 
 from .credentials import parse
-from .discovery import discover
+from .discovery import Listener, discover
 
 
 def state_dir() -> Path:
     key = hashlib.sha256(str(paths.get_codex_home().resolve()).encode()).hexdigest()[:16]
     return paths.get_provider_root('codex') / 'live' / key
+
+
+def live_hosts() -> tuple[str, ...]:
+    """ssh hosts from codex.liveHosts. load_codex_settings already dropped a bad list."""
+    return parse_hosts(load_codex_settings(paths.get_backup_root()).live_hosts)
 
 
 def unit_name() -> str:
@@ -62,6 +67,10 @@ def _start_service() -> None:
             raise RuntimeError('Could not start the Codex auth helper; check the systemd user session')
 
 
+def _unsupported_warning(unsupported: list) -> str:
+    return f'{len(unsupported)} Codex processes have no supported auth socket; their login is unchanged'
+
+
 def sync_live(*, timeout: float = 12) -> dict:
     """Start supervised refresh support, then wait for per-server acknowledgments.
 
@@ -72,11 +81,14 @@ def sync_live(*, timeout: float = 12) -> dict:
     if not sys.platform.startswith('linux'):
         report['warnings'].append('Live Codex swaps currently support Linux Unix listeners only')
         return report
+    # Only the helper looks at remote hosts. An ssh round trip here would
+    # stall every switch while a host sleeps, and two views could disagree.
     listeners, unsupported = discover(paths.get_codex_home())
-    report['unsupported'] = unsupported
-    if unsupported:
-        report['warnings'].append(f'{len(unsupported)} Codex processes have no supported auth socket; their login is unchanged')
-    if not listeners:
+    hosts = live_hosts()
+    if not listeners and not hosts:
+        if unsupported:
+            report['unsupported'] = unsupported
+            report['warnings'].append(_unsupported_warning(unsupported))
         return report
     try:
         credential = parse(CodexAccountStore().read_live())
@@ -84,20 +96,26 @@ def sync_live(*, timeout: float = 12) -> dict:
         atomic_write_json(state_dir() / 'request.json', {'id': request_id})
         _start_service()
         deadline = time.monotonic() + timeout
-        expected = {listener.pid for listener in listeners}
+        expected = {listener.key for listener in listeners}
         while time.monotonic() < deadline:
             status = read_status()
             if status.get('requestId') == request_id and (
                 status.get('accountId') == credential.account_id or status.get('error')
             ):
-                rows = {row['pid']: row for row in status.get('servers', [])}
+                rows = {Listener(row['pid'], '', row.get('host', '')).key: row
+                        for row in status.get('servers', [])}
                 if expected.issubset(rows):
-                    report['updated'] = sum(rows[pid]['status'] == 'updated' for pid in expected)
-                    report['failed'] = [rows[pid] for pid in sorted(expected) if rows[pid]['status'] != 'updated']
+                    report['updated'] = sum(row['status'] == 'updated' for row in rows.values())
+                    report['failed'] = [row for row in rows.values() if row['status'] != 'updated']
+                    report['unsupported'] = status.get('unsupported', unsupported)
+                    report['warnings'].extend(status.get('remoteErrors') or [])
+                    if report['unsupported']:
+                        report['warnings'].append(_unsupported_warning(report['unsupported']))
                     if report['failed']:
                         report['warnings'].append(f'{len(report["failed"])} Codex servers did not confirm the account; inspect cswap codex live status')
                     return report
             time.sleep(0.1)
+        report['unsupported'] = unsupported
         raise RuntimeError('Live Codex swap was not confirmed before timeout; inspect cswap codex live status')
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         report['warnings'].append(str(exc))
