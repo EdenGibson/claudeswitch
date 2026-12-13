@@ -543,6 +543,143 @@ class UsageOutcome:
     retry_after_s: float | None = None
 
 
+# -- usage for an inference-only token ---------------------------------------
+#
+# A setup-token (``claude setup-token``, one year) carries ``user:inference``
+# only, and ``/api/oauth/usage`` answers it 403. Every ``/v1/messages`` reply
+# does carry the account's rate-limit windows in headers, so a one-token
+# request is the measurement. Measured 2026-12-13 against two setup-tokens:
+#
+#   anthropic-ratelimit-unified-7d-utilization = 0.94   (a fraction of 1)
+#   anthropic-ratelimit-unified-7d-reset       = 1797328800   (epoch seconds)
+#   anthropic-ratelimit-unified-7d-status      = allowed_warning
+#
+# The 5h names follow the same pattern; neither measured account had a 5-hour
+# window, so that half is unobserved. Per-model weekly windows arrive only as
+# opaque ids (``…-usage-scopes``), so a probed account reports no ``scoped``
+# entry.
+
+#: The cheapest model the probe can ask. A retired id shows as ``http-404``.
+USAGE_PROBE_MODEL = "claude-haiku-5-5"
+#: Anthropic answers an OAuth token a bare 429 unless the request opens with
+#: Claude Code's own system prompt (measured 2026-12-13).
+CLAUDE_CODE_SYSTEM_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude."
+_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
+_UNIFIED_PREFIX = "anthropic-ratelimit-unified-"
+#: Header window abbreviation → the usage API's key for the same window.
+_UNIFIED_WINDOWS = (("5h", "five_hour"), ("7d", "seven_day"))
+#: A window Anthropic is refusing requests on is full, whatever else it says.
+_UNIFIED_REJECTED = "rejected"
+
+
+def is_inference_only(oauth_data: dict) -> bool:
+    """Whether a credential is a setup-token rather than a full login.
+
+    A full login has a refresh token and the ``user:profile`` scope. A
+    setup-token has neither, and ``cswap add-token`` stores it with
+    ``user:inference`` alone. A credential that names no scopes at all is
+    left on the usage endpoint: nothing says it lacks the scope.
+    """
+    if oauth_data.get("refreshToken"):
+        return False
+    scopes = oauth_data.get("scopes")
+    return isinstance(scopes, list) and "user:profile" not in scopes
+
+
+def usage_data_from_ratelimit_headers(headers) -> dict:
+    """The usage API's raw shape, read from a ``/v1/messages`` reply's headers.
+
+    Returns only the windows the headers describe; ``{}`` when there are none.
+    A value that does not parse drops that one field, never the whole reading.
+    """
+    data: dict = {}
+    for short, key in _UNIFIED_WINDOWS:
+        base = f"{_UNIFIED_PREFIX}{short}-"
+        utilization = _header_float(headers, base + "utilization")
+        rejected = (headers.get(base + "status") or "").strip() == _UNIFIED_REJECTED
+        if rejected:
+            pct = 100.0
+        elif utilization is not None:
+            # round(): 0.031 * 100 is 3.1000000000000005 in binary floats.
+            pct = round(utilization * 100.0, 6)
+        else:
+            continue
+        window: dict = {"utilization": pct}
+        reset = _header_float(headers, base + "reset")
+        if reset is not None:
+            try:
+                window["resets_at"] = datetime.fromtimestamp(
+                    reset, timezone.utc
+                ).isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass
+        data[key] = window
+    return data
+
+
+def _header_float(headers, name: str) -> float | None:
+    raw = headers.get(name)
+    if raw is None:
+        return None
+    try:
+        return float(str(raw).strip())
+    except ValueError:
+        return None
+
+
+def request_usage_headers(access_token: str):
+    """Send the one-token probe and return the reply's headers.
+
+    A refused request (429 at the limit) carries the same headers, and those
+    are the answer, so it returns them too. Any other failure raises.
+    """
+    body = {
+        "model": USAGE_PROBE_MODEL,
+        "max_tokens": 1,
+        "system": CLAUDE_CODE_SYSTEM_PROMPT,
+        "messages": [{"role": "user", "content": "."}],
+    }
+    req = urllib.request.Request(
+        _MESSAGES_URL,
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "anthropic-beta": OAUTH_BETA_HEADER,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            "User-Agent": "claude-swap/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.headers
+    except urllib.error.HTTPError as e:
+        if e.headers is not None and usage_data_from_ratelimit_headers(e.headers):
+            return e.headers
+        raise
+
+
+def _try_probe_usage(access_token: str, context: str) -> UsageOutcome:
+    """Usage for an inference-only token, from one reply's rate-limit headers."""
+    try:
+        data = usage_data_from_ratelimit_headers(request_usage_headers(access_token))
+    except Exception as e:
+        kind, retry_after = _classify_usage_error(e)
+        cause = kind if retry_after is None else f"{kind}, retry-after {retry_after:.0f}s"
+        # Not _log_usage_failure: its 429 text names the usage endpoint's
+        # budget, and this request never touches that endpoint.
+        _logger.warning("Usage probe failed %s: %s", context, cause)
+        _logger.debug("Usage probe failure detail %s: %r", context, e)
+        if kind == "http-401":
+            # Anthropic refuses the token and there is no refresh token to
+            # heal it with. Reported as the store's permanent error, so the
+            # slot reads "re-login needed" and stops being polled.
+            return UsageOutcome(None, error="no_refresh_token")
+        return UsageOutcome(None, error=kind, retry_after_s=retry_after)
+    return UsageOutcome(build_usage_result(data) if data else None)
+
+
 def fetch_usage(access_token: str) -> dict | None:
     """Fetch 5-hour and 7-day utilization from the Anthropic usage API."""
     try:
@@ -570,6 +707,10 @@ def try_fetch_usage_for_account(
     access_token = oauth.get("accessToken") if oauth else None
     if not access_token:
         return UsageOutcome(None, error="no-access-token")
+    if is_inference_only(oauth):
+        # A setup-token: nothing to refresh, and the usage endpoint refuses
+        # it. Active or not, the probe is the only reading there is.
+        return _try_probe_usage(access_token, context)
 
     working_credentials = credentials
 

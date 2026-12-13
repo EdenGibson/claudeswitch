@@ -1379,3 +1379,180 @@ class TestFetchOauthProfile:
             "401" in r.message and "pre-fix" in r.message
             for r in caplog.records
         )
+
+
+class TestSetupTokenUsageFromReplyHeaders:
+    """A setup-token is inference-only: /api/oauth/usage answers it 403. Its
+    usage comes from the rate-limit headers on a one-token /v1/messages reply."""
+
+    URL = "https://api.anthropic.com/v1/messages"
+
+    @staticmethod
+    def _setup_token() -> str:
+        return json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-setup",
+                "scopes": ["user:inference"],
+            }
+        })
+
+    @staticmethod
+    def _headers(**values: str):
+        import email.message
+        hdrs = email.message.Message()
+        for name, value in values.items():
+            hdrs["anthropic-ratelimit-unified-" + name.replace("_", "-")] = value
+        return hdrs
+
+    @classmethod
+    def _reply(cls, **values: str) -> MagicMock:
+        resp = MagicMock()
+        resp.headers = cls._headers(**values)
+        resp.read.return_value = b"{}"
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        return resp
+
+    def _fetch(self, credentials: str | None = None, **kwargs):
+        return oauth.try_fetch_usage_for_account(
+            "3", "a@b.c", credentials or self._setup_token(), is_active=False, **kwargs
+        )
+
+    def test_seven_day_window_comes_from_the_reply_headers(self):
+        reply = self._reply(**{
+            "7d_utilization": "0.94", "7d_reset": "1797328800",
+            "7d_status": "allowed_warning", "status": "allowed_warning",
+        })
+        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=reply) as urlopen:
+            outcome = self._fetch()
+
+        assert outcome.error is None
+        assert outcome.usage["seven_day"]["pct"] == 94.0
+        assert outcome.usage["seven_day"]["resets_at"] == "2026-12-15T10:00:00+00:00"
+        assert "five_hour" not in outcome.usage
+        request = urlopen.call_args.args[0]
+        assert request.full_url == self.URL
+        assert request.get_method() == "POST"
+        body = json.loads(request.data)
+        assert body["max_tokens"] == 1
+        assert body["model"] == oauth.USAGE_PROBE_MODEL
+        # Without this system prompt Anthropic answers an OAuth token a bare 429.
+        assert body["system"] == oauth.CLAUDE_CODE_SYSTEM_PROMPT
+
+    def test_five_hour_and_seven_day_windows_both_map(self):
+        reply = self._reply(**{
+            "5h_utilization": "0.5", "5h_reset": "1797130000",
+            "7d_utilization": "0.031", "7d_reset": "1797458400",
+        })
+        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=reply):
+            outcome = self._fetch()
+
+        assert outcome.usage["five_hour"]["pct"] == 50.0
+        assert outcome.usage["seven_day"]["pct"] == 3.1
+        assert oauth.account_headroom(outcome.usage) == 50.0
+
+    def test_active_setup_token_is_probed_too(self):
+        reply = self._reply(**{"7d_utilization": "0.2", "7d_reset": "1797458400"})
+        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=reply):
+            outcome = oauth.try_fetch_usage_for_account(
+                "3", "a@b.c", self._setup_token(), is_active=True,
+            )
+        assert outcome.usage["seven_day"]["pct"] == 20.0
+
+    def test_a_429_that_carries_the_headers_is_a_measurement_not_a_failure(self):
+        err = urllib.error.HTTPError(
+            self.URL, 429, "Too Many",
+            hdrs=self._headers(**{
+                "status": "rejected", "representative_claim": "seven_day",
+                "7d_utilization": "1.0", "7d_reset": "1797328800", "7d_status": "rejected",
+            }),
+            fp=None,
+        )
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+            outcome = self._fetch()
+
+        assert outcome.error is None
+        assert outcome.usage["seven_day"]["pct"] == 100.0
+        assert oauth.account_headroom(outcome.usage) == 0.0
+
+    def test_a_rejected_window_without_a_utilization_reads_as_full(self):
+        err = urllib.error.HTTPError(
+            self.URL, 429, "Too Many",
+            hdrs=self._headers(**{
+                "status": "rejected", "7d_status": "rejected", "7d_reset": "1797328800",
+            }),
+            fp=None,
+        )
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+            outcome = self._fetch()
+
+        assert outcome.error is None
+        assert outcome.usage["seven_day"]["pct"] == 100.0
+
+    def test_a_bare_429_is_a_failure(self):
+        import email.message
+        hdrs = email.message.Message()
+        hdrs["Retry-After"] = "30"
+        err = urllib.error.HTTPError(self.URL, 429, "Too Many", hdrs=hdrs, fp=None)
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+            outcome = self._fetch()
+
+        assert outcome.usage is None
+        assert outcome.error == "http-429"
+        assert outcome.retry_after_s == 30.0
+
+    def test_a_refused_setup_token_is_a_permanent_failure(self):
+        """No refresh token can heal it, so the store must stop polling it."""
+        import email.message
+        from claude_swap.usage_store import PERMANENT_AUTH_ERRORS
+        err = urllib.error.HTTPError(
+            self.URL, 401, "Unauthorized", hdrs=email.message.Message(), fp=None,
+        )
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+            outcome = self._fetch()
+
+        assert outcome.usage is None
+        assert outcome.error in PERMANENT_AUTH_ERRORS
+
+    def test_a_reply_without_window_headers_is_a_clean_empty_result(self):
+        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=self._reply()):
+            outcome = self._fetch()
+
+        assert outcome.error is None
+        assert outcome.usage is None
+
+    def test_a_malformed_header_drops_only_its_own_window(self):
+        reply = self._reply(**{
+            "5h_utilization": "lots", "5h_reset": "1797130000",
+            "7d_utilization": "0.4", "7d_reset": "soon",
+        })
+        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=reply):
+            outcome = self._fetch()
+
+        assert "five_hour" not in outcome.usage
+        assert outcome.usage["seven_day"]["pct"] == 40.0
+        assert "resets_at" not in outcome.usage["seven_day"]
+
+    def test_a_full_login_still_uses_the_usage_endpoint(self):
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(
+            {"seven_day": {"utilization": 12.0, "resets_at": None}}
+        ).encode()
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=resp) as urlopen:
+            outcome = self._fetch(TestTryFetchUsageOutcome._make_credentials())
+
+        assert outcome.usage["seven_day"]["pct"] == 12.0
+        assert urlopen.call_args.args[0].full_url.endswith("/api/oauth/usage")
+
+    def test_inference_only_detection(self):
+        assert oauth.is_inference_only({"accessToken": "t", "scopes": ["user:inference"]})
+        # No scopes named: nothing says the usage endpoint would refuse it.
+        assert not oauth.is_inference_only({"accessToken": "t"})
+        assert not oauth.is_inference_only(
+            {"accessToken": "t", "refreshToken": "r", "scopes": ["user:inference"]}
+        )
+        assert not oauth.is_inference_only(
+            {"accessToken": "t", "scopes": ["user:inference", "user:profile"]}
+        )

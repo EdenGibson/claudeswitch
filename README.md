@@ -497,6 +497,15 @@ cswap add-token --email user@example.com     # optional label override
 `--email` is optional; omitted values use `setup-token-{slot}@token.local`
 (or `api-key-{slot}@token.local` for API keys). No Anthropic API calls are made.
 
+**Setup-token usage.** A setup-token carries the `user:inference` scope only, and
+Anthropic's usage endpoint refuses it. cswap reads a setup-token account's usage
+from the rate-limit headers on a one-token Haiku request instead, on the same
+schedule as every other account, so `cswap list` and `cswap auto` treat it like a
+normal login. Each reading costs about 35 input tokens of that account's quota.
+Per-model weekly windows (for example Fable) are not readable this way, so a
+setup-token account shows only its 5-hour and 7-day windows. A token Anthropic
+refuses shows as "re-login needed"; replace it with `cswap add-token`.
+
 **API-key accounts.** An `sk-ant-api...` value registers a managed API-key account
 (the kind Claude Code uses after `/login` with a key) rather than an OAuth
 setup-token. It switches like any other account; since API keys have no subscription
